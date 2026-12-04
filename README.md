@@ -179,22 +179,38 @@ ln -s /Users/sonoma/code/openvpn-remote-control node_modules/dsh-remote-anynet
 
 也就是说：**服务端其实认这个 Token，只是浏览器换了 origin 就不会把它送出来了**。
 
-**三种解法**：
+**四种解法（从最推荐到兼容）**：
 
-1. **用稳定主机名代替 IP（推荐）**
+0. **不再扫码：长期密码 + 自动识别地址（本版新增，最推荐）**
+   在手机上直接打开 `http://<任意可用地址>:3080/auth`，**输一次长期密码**即可。
+   - 不再依赖二维码，不需要扫描器
+   - 登录成功后服务端返回一个**不绑 origin 的长期 token**（365 天），
+     客户端存进本地，后续请求用 `Authorization: Bearer` 显式携带 ——
+     显式请求头不受浏览器 origin 隔离约束，所以**换地址也能继续用**
+   - 这与 info_report 的做法一致（它把 token 存 AsyncStorage 并手动拼 Cookie 头）
+   - 接口：`POST /api/remote-anynet/session { credential }` → `{ token, expiresAt }`
+   - ⚠ 注意：`localStorage` 同样是 origin 隔离的。所以换 IP 后首次打开新地址仍需输一次密码；
+     想彻底免输，请配合解法 1（主机名，origin 恒定）使用
+
+1. **用稳定主机名代替 IP**
    把「优先级」选成 **主机名（稳定）**，二维码地址变成 `http://<机器名>.local:3080/...`。
-   origin 恒定 ⇒ Cookie 存活 ⇒ **IP 变了不用重扫**。
+   origin 恒定 ⇒ Cookie / localStorage 都存活 ⇒ **IP 变了不用重登**。
    - 需要 Android 12+（系统自带 mDNS 解析器）或 iOS；Android 11 及以下不解析 `.local`
    - 只在同一局域网内有效（mDNS 是链路本地协议），**跨隧道不可用**
+
 2. **局域网扫描匹配**
    打开 `/remote-anynet` → 「局域网自动发现」→ 「扫描局域网实例」，
-   列出同网段里的 DSH 实例及其当前 IP，直接用那个地址重新扫码。
+   列出同网段里的 DSH 实例及其当前 IP，直接用那个地址重新登录。
    这是给旧 Android 的兼容路（它不认 `.local`）。
+   - 探测端点 `/api/remote-anynet/ping` 已开 CORS（只回实例名/版本/主机名，不含凭据），
+     因此手机浏览器里的 JS 能直接跨源读取，否则扫描必被浏览器拦掉
+
 3. **隧道场景**
    `.local` 不跨隧道。隧道 IP（`10.8.0.2`）也会变时，需要给隧道侧固定 DHCP，
    或在 `prefer` 里选具体隧道类型 + `pinnedAddress` 固定一个不常变的地址。
 
-> 换个说法：**同一个局域网内用主机名，异地用隧道地址**，两者各司其职。
+> 一句话：**同局域网用主机名（origin 恒定），异地用隧道地址 + 输密码**。
+> 密码只需设一次；地址变了顶多再输一次，不再需要扫码。
 ## 5. 配置
 
 配置与上游共用同一份 `~/.dsh/remote-anynet/settings.json`（权限 0600），
