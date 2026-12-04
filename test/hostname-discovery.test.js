@@ -166,6 +166,24 @@ test('probePeerLiveness 导出可用（对端探测的入口）', async () => {
 	assert.equal(probePeerLiveness(new Map()).size, 0);
 });
 
+test('isTunnelAlive：网关可达但 ifconfig 对端不可达，仍应判为健康（EasyTier 实况）', async () => {
+	const { isTunnelAlive } = await import('../lib/nets.js');
+	// 真实场景：EasyTier 拿到 10.126.126.11，ifconfig 写对端 10.8.8.8（永远不通），
+	// 但网段网关 10.126.126.1 是可达的。
+	const easyTier = { name: 'utun4', address: '10.126.126.11', onlinkCidr: '10.126.126.0/24' };
+	// 模拟：只探到网关 10.126.126.1 在通
+	const gwAlive = (ip) => ip === '10.126.126.1';
+	assert.equal(isTunnelAlive(easyTier, '10.8.8.8', gwAlive), true, '网关活 => 隧道活（不得误杀）');
+	// 对照：两个都不通才算死
+	const allDead = () => false;
+	assert.equal(isTunnelAlive(easyTier, '10.8.8.8', allDead), false);
+	// 对照：OpenVPN 这种点对点，对端活就够
+	const ovpn = { name: 'utun4', address: '10.8.0.2', onlinkCidr: '10.8.0.0/24' };
+	assert.equal(isTunnelAlive(ovpn, '10.8.0.1', (ip) => ip === '10.8.0.1'), true);
+	// 没有任何可探目标时返回 null（"不知道"，不能当作死）
+	assert.equal(isTunnelAlive({ name: 'x', address: '10.0.0.1', onlinkCidr: null }, '', allDead), null);
+});
+
 
 test('prefer=hostname 不得影响虚拟网：隧道地址仍在列表里，免密网段不被清空', async () => {
 	const { listOverlayAddresses } = await import('../lib/auth/overlay.js');
