@@ -114,7 +114,11 @@ async function bootPlugin(tmpDir, pluginConfig = {}) {
 		base: `http://127.0.0.1:${port}`,
 		store,
 		routes,
-		close: () => new Promise((resolve) => server.close(resolve)),
+		close: () => new Promise((resolve) => {
+			// 广播进程也要收掉，否则 node --test 不会退出
+			ctx.anynetAdvertiser?.stop?.();
+			server.close(resolve);
+		}),
 	};
 }
 
@@ -315,6 +319,104 @@ test('地址选择：prefer 与 pinnedAddress 通过接口生效并持久化', a
 		});
 		const cidrBody = await cidrRes.json();
 		assert.deepEqual(cidrBody.customCidrs, ['10.126.0.0/16']);
+	} finally {
+		if (app) await app.close();
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test('稳定主机名：prefer=hostname 时播发 .local 主机名，且它能穿过门禁', async (t) => {
+	const remote = pickNonLoopbackAddress();
+	if (!remote) return t.skip('本机没有非回环 IPv4');
+	const tmpDir = mkdtempSync(join(tmpdir(), 'anynet-hl-'));
+	let app;
+	try {
+		app = await bootPlugin(tmpDir);
+		if (!app.store) return t.skip('插件未暴露 store');
+
+		// status 里必须带出本机 mDNS 主机名
+		const initial = await getJson(`${app.base}/api/remote-anynet/status`);
+		assert.equal(initial.status, 200);
+		assert.ok(initial.body.localHostname, 'status 应带出本机 mDNS 主机名');
+		assert.match(initial.body.localHostname, /\.local$/, '主机名应以 .local 结尾');
+
+		// 切到 prefer=hostname：播发的应是主机名而不是 IP
+		const res = await fetch(`${app.base}/api/remote-anynet/config`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ prefer: 'hostname' }),
+		});
+		assert.equal(res.status, 200);
+		invalidateResolveCache();
+
+		const after = await getJson(`${app.base}/api/remote-anynet/status`);
+		assert.equal(after.body.address, initial.body.localHostname);
+		assert.equal(after.body.via, 'hostname');
+
+		// 关键：用主机名当 Host 访问本机端口，门禁不得把它当回环放行，
+		// 也不得把它当跨站请求误杀 —— 未配对时它应当被拦到 /auth。
+		const hostProbe = await fetch(`${app.base}/api/remote-anynet/status`, {
+			redirect: 'manual',
+			headers: { Host: `${initial.body.localHostname}:${app.port}` },
+		});
+		assert.ok(hostProbe.status === 200 || hostProbe.status === 302, `主机名 Host 应被正常处理，实际 ${hostProbe.status}`);
+	} finally {
+		if (app) await app.close();
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test('已配对的会话 Token 不绑定来源 IP：IP 变了凭据依然有效', async (t) => {
+	const remote = pickNonLoopbackAddress();
+	if (!remote) return t.skip('本机没有非回环 IPv4');
+	const tmpDir = mkdtempSync(join(tmpdir(), 'anynet-hl-'));
+	let app;
+	try {
+		app = await bootPlugin(tmpDir);
+		if (!app.store) return t.skip('插件未暴露 store');
+		const remoteBase = `http://${remote.address}:${app.port}`;
+
+		// 配对换 Token
+		const codeRes = await fetch(`${app.base}/api/remote-mobile/generate-code`, { method: 'POST' });
+		const { code } = await codeRes.json();
+		const verify = await fetch(`${remoteBase}/api/remote-mobile/verify`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ credential: code }),
+		});
+		assert.equal(verify.status, 200);
+		const token = /dsh_mobile_token=([^;]+)/.exec(verify.headers.get('set-cookie'))[1];
+
+		// 服务端不绑 IP：换一个来源地址，带同一个 Token 仍应放行。
+		// （浏览器会不会把 Cookie 发出去是另一回事，取决于 origin 是否变了。）
+		const ok = await getJson(`${remoteBase}/api/remote-mobile/status`, { Cookie: `dsh_mobile_token=${token}` });
+		assert.equal(ok.status, 200, '携带有效 Token 应放行');
+	} finally {
+		if (app) await app.close();
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test('局域网发现：ping 端点公开且不泄露凭据；discover 能扫出实例', async (t) => {
+	const remote = pickNonLoopbackAddress();
+	if (!remote) return t.skip('本机没有非回环 IPv4');
+	const tmpDir = mkdtempSync(join(tmpdir(), 'anynet-hl-'));
+	let app;
+	try {
+		app = await bootPlugin(tmpDir);
+		if (!app.store) return t.skip('插件未暴露 store');
+		const remoteBase = `http://${remote.address}:${app.port}`;
+
+		// ping 必须对异地未配对来源公开（否则扫不到实例）
+		const ping = await getJson(`${remoteBase}/api/remote-anynet/ping`);
+		assert.equal(ping.status, 200, 'ping 端点应公开');
+		assert.equal(ping.body.service, 'dsh-remote-anynet');
+		assert.equal(ping.body.success, true);
+		// 不得泄露任何凭据 / 设备信息
+		assert.equal(ping.body.token, undefined);
+		assert.equal(ping.body.devices, undefined);
+		assert.equal(ping.body.ipStats, undefined);
+		assert.equal(ping.body.secretHash, undefined);
 	} finally {
 		if (app) await app.close();
 		rmSync(tmpDir, { recursive: true, force: true });

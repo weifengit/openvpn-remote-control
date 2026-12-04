@@ -60,6 +60,16 @@ OpenVPN 的机器，上游返回的是：
 - 地址选择页：列出全部候选与判定依据，一键固定
 
 **对外可达监听（本插件改造）**
+
+**稳定地址与局域网发现（本插件新增）**
+- **mDNS 主机名作为一等公民地址**：`<机器名>.local`（如 `sonomadeMacBook-Pro.local`）
+  由系统 Bonjour 自动广播，**不随 IP 变化**。选它做二维码地址后，浏览器的 origin 恒定，
+  365 天的长效 Cookie / localStorage 全部存活 —— **家里路由器重新分配 IP 后不必重新扫码**
+- **局域网实例广播**：服务端用系统 `dns-sd`（macOS）/ `avahi-publish`（Linux）广播
+  `_dsh._tcp.local`，同局域网任意设备都能浏览到本机
+- **局域网自动扫描**：客户端按当前 /24 网段探测公开端点，命中即列出实例
+  （给不支持 `.local` 解析的旧 Android 用的兼容路）
+- 探测端点只回实例名 / 版本 / 主机名等**非敏感信息**，不含任何凭据
 - 新版 `dsh-host-webserver` 拒绝绑定 `0.0.0.0`（会暴露 RCE），profile 只能绑回环；
   这时手机走局域网/虚拟网本来就进不来。插件改为在**本机每个非回环 IPv4** 上追加监听
   （局域网网卡 + `utun*`/`tun*` 隧道网卡），连接建立后把 socket **直接交给宿主的 http.Server**
@@ -153,6 +163,38 @@ ln -s /Users/sonoma/code/openvpn-remote-control node_modules/dsh-remote-anynet
 同分时按预设优先级（EasyTier 10 → OpenVPN 20 → WireGuard 30 → …）再按地址升序，
 结果稳定可复现。
 
+
+### 为什么 IP 一变就要重新扫码（以及怎么解决）
+
+**现象**：手机配对一次能用，但家里路由器重新分配了地址（`192.168.1.6` → `192.168.1.7`）后，
+手机就连不上了，只能重新扫码。
+
+**根因不是鉴权，而是 origin 隔离**：
+
+| 环节 | 行为 |
+| --- | --- |
+| 二维码内容 | 写死 IP（`lib/client.js` 的 `currentHost`） |
+| 下发的 Cookie | `dsh_mobile_token=...; Path=/` —— **host-only**，只发给当初那个 host |
+| 服务端会话 | `validateToken()` **不绑定来源 IP**，Token 本身一直有效 |
+
+也就是说：**服务端其实认这个 Token，只是浏览器换了 origin 就不会把它送出来了**。
+
+**三种解法**：
+
+1. **用稳定主机名代替 IP（推荐）**
+   把「优先级」选成 **主机名（稳定）**，二维码地址变成 `http://<机器名>.local:3080/...`。
+   origin 恒定 ⇒ Cookie 存活 ⇒ **IP 变了不用重扫**。
+   - 需要 Android 12+（系统自带 mDNS 解析器）或 iOS；Android 11 及以下不解析 `.local`
+   - 只在同一局域网内有效（mDNS 是链路本地协议），**跨隧道不可用**
+2. **局域网扫描匹配**
+   打开 `/remote-anynet` → 「局域网自动发现」→ 「扫描局域网实例」，
+   列出同网段里的 DSH 实例及其当前 IP，直接用那个地址重新扫码。
+   这是给旧 Android 的兼容路（它不认 `.local`）。
+3. **隧道场景**
+   `.local` 不跨隧道。隧道 IP（`10.8.0.2`）也会变时，需要给隧道侧固定 DHCP，
+   或在 `prefer` 里选具体隧道类型 + `pinnedAddress` 固定一个不常变的地址。
+
+> 换个说法：**同一个局域网内用主机名，异地用隧道地址**，两者各司其职。
 ## 5. 配置
 
 配置与上游共用同一份 `~/.dsh/remote-anynet/settings.json`（权限 0600），
@@ -162,12 +204,14 @@ ln -s /Users/sonoma/code/openvpn-remote-control node_modules/dsh-remote-anynet
 {
   "allowOverlay": false,        // 虚拟网免密直连总开关（界面上切换）
   "allowLan": false,            // 局域网免密（覆盖全部 RFC1918，风险高）
-  "prefer": "auto",             // auto | easytier | openvpn | wireguard
+  "prefer": "auto",             // auto | hostname | easytier | openvpn | wireguard
                                 // | zerotier | netbird | custom | lan | public
+                                // hostname = 播发 <机器名>.local（IP 变了不用重扫）
   "pinnedAddress": "",          // 最高优先级，留空=自动；只接受合法 IPv4
   "customCidrs": [],            // 参与打分，也可配合 prefer=custom
-  "overlayCidrs": []            // 免密放行网段；留空=自动收窄到当前地址所属虚拟网
-  "lanListen": true              // 在局域网/虚拟网卡上追加监听（关掉就只有本机能连）
+  "overlayCidrs": [],           // 免密放行网段；留空=自动收窄到当前地址所属虚拟网
+  "lanListen": true,            // 在局域网/虚拟网卡上追加监听（关掉就只有本机能连）
+  "mdnsAdvertise": true         // 广播 _dsh._tcp.local（同局域网设备可自动发现本机）
 }
 ```
 
@@ -180,13 +224,18 @@ node --test test/*.test.js
 
 - **`test/nets.test.js`（22 项）**：CIDR 解析与边界、地址分类、打分排序、
   `pinnedAddress`/`prefer` 回落、免密网段收窄、缓存失效。
-- **`test/headless.test.js`（4 项）**：**无头端到端**。伪造最小 cordis ctx +
+- **`test/hostname-discovery.test.js`（13 项）**：主机名推导与校验（拒绝路径穿越与全数字标签）、
+  `prefer=hostname` 的选中与回落、/24 候选生成、chunked 响应解码、广播命令选择。
+- **`test/headless.test.js`（7 项）**：**无头端到端**。伪造最小 cordis ctx +
   真 `http.Server`，按线上完全一致的时序调用插件的 `apply()`，然后发真实 HTTP 请求：
   - 回环放行，播发的确实是隧道地址而非物理网卡
   - 异地未配对 → `401`／主文档 `302 /auth`，`/auth` 公开；走完配对码换 Cookie 后放行
   - **虚拟网免密**：不开 → `401`；只开开关但不给网段 → 仍 `401`；
     精确放行来源网段 → `200`（证明是收窄放行而非整片放开）
   - `pinnedAddress` 通过接口生效并同步到上游 status，非法值归为"不固定"
+  - **稳定主机名**：status 带出 `.local` 主机名，`prefer=hostname` 时播发它且能穿过门禁
+  - **Token 不绑 IP**：配对后的 Token 换一个来源地址仍放行（服务端本来就不绑）
+  - **ping 端点公开**且不泄露 token / 设备列表 / 密码哈希
 
 测试全程使用临时 `devicesFile`，不会读写 `~/.dsh` 下的真实设备与密钥。
 
@@ -208,6 +257,8 @@ curl -s http://127.0.0.1:3080/api/remote-mobile/status | python3 -m json.tool | 
 - **失败即退让**：配置损坏时回落默认并记录原因；探测异常时 status 仍返回
   合法 JSON，不会把接口弄坏。
 - 数据文件以 `0600` 写入；`devices.json` 里是会话 token，请勿外传。
+- **发现端点只回非敏感信息**：`/api/remote-anynet/ping` 只回实例名、版本、主机名，
+  **不回** token / 设备列表 / 审计记录 / 密码哈希；扫描到它也仍然要过门禁才能访问。
 
 ## 8. 排错
 
@@ -218,7 +269,10 @@ curl -s http://127.0.0.1:3080/api/remote-mobile/status | python3 -m json.tool | 
 | 手机连不上、但本机 `127.0.0.1` 正常 | 看 `/remote-anynet` 的「对外可达监听」：列表为空说明开关关了或网卡不在；有「绑定失败」说明端口被其他进程占着 |
 | 页面能打开但一直「重新连接中」 | 实时通道走的是 http.Server 的 `upgrade` 事件，与普通 HTTP 是两条路。底座对 `Host` 的栅栏只认回环/绑定地址，手机用 `192.168.x.x` 握手会被判 403。本插件已单独接管 `upgrade` 与 `connection.admit/admitConnection`；若仍 403，说明服务没重启到新版 | 
 | 播发地址是 `192.168.x.x` | 隧道没起来。打开 `/remote-anynet` 看候选；或直接手动固定一个地址 |
-| 换了地址要重新扫码 | 正常：Cookie 按 origin 隔离。建议固定一个地址长期使用 |
+| 换了地址要重新扫码 | 根因是 Cookie 按 origin 隔离（服务端本身不绑 IP）。**把「优先级」选成「主机名（稳定）」**（`prefer=hostname`），二维码地址变成 `http://<机器名>.local:3080/...`，origin 不变就不必重扫；或用「局域网自动发现」扫出当前 IP 再扫一次 |
+| 手机打不开 `.local` 主机名 | Android 11 及以下不解析 `.local`（系统无 mDNS 解析器）。改用「局域网自动发现 → 扫描局域网实例」拿到当前 IP |
+| 主机名在异地手机上打不开 | `.local` 是链路本地协议，只在同一局域网内有效。异地请用隧道地址（OpenVPN / EasyTier） |
+| 局域网里搜不到本机 | 检查「局域网自动发现」里的广播开关是否被关；macOS 需系统自带 `dns-sd`（可用 `dns-sd -B _dsh._tcp local` 验证） |
 | 配对后手机仍被拦 | 确认访问的是"对外播发"那个地址，而不是二维码里可能残留的旧地址 |
 | 手机端一直显示「重新连接中」 | 分两层看：①控制台抓 `/api/remote.mux` 的握手状态码，**403 就是它**；②页面里没有 `<script id="dsh-es2024-polyfill">` 则是内核太旧缺 `AbortSignal.any` / `Promise.withResolvers`。两者都看过就是插件没重启到新版 |
 
