@@ -151,6 +151,28 @@ test('ping 载荷：只回非敏感信息，且能识别出本插件实例', () 
 });
 
 
+test('prefer=hostname 不得影响虚拟网：隧道地址仍在列表里，免密网段不被清空', async () => {
+	const { listOverlayAddresses } = await import('../lib/auth/overlay.js');
+	const { resolveOverlayCidrs } = await import('../lib/nets.js');
+	invalidateResolveCache();
+
+	// 回归用例：prefer=hostname 曾被误当成"只放行 hostname 这一类组网"，
+	// 导致隧道地址从地址表消失、免密放行网段被清空 —— 异地接入直接失效。
+	const opts = { prefer: 'hostname', localHostname: 'mybox.local', interfaces: IFACES, peers: new Map() };
+	const rows = listOverlayAddresses(opts);
+	assert.ok(rows.some((r) => r.address === '10.8.0.2'), '隧道地址必须仍在地址表里');
+
+	invalidateResolveCache();
+	const cidrs = resolveOverlayCidrs(opts);
+	assert.ok(cidrs.length > 0, '虚拟网免密放行网段不能被清空');
+	assert.ok(cidrs.includes('10.8.0.0/24'), `应包含 OpenVPN 网段，实际：${cidrs}`);
+
+	// 与 prefer=auto 的行为必须一致（hostname 只影响播发地址，不改变隧道处理）
+	invalidateResolveCache();
+	const autoCidrs = resolveOverlayCidrs({ prefer: 'auto', interfaces: IFACES, peers: new Map() });
+	assert.deepEqual(cidrs, autoCidrs, 'prefer=hostname 与 auto 的免密网段应一致');
+});
+
 test('decodeChunkedBody：还原 chunked 响应体（Node http.Server 默认就是 chunked）', () => {
 	const payload = '{"success":true,"service":"dsh-remote-anynet"}';
 	const raw = `${payload.length.toString(16)}\r\n${payload}\r\n0\r\n\r\n`;
