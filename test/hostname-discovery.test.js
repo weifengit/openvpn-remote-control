@@ -150,6 +150,22 @@ test('ping 载荷：只回非敏感信息，且能识别出本插件实例', () 
 	assert.equal(isAnyNetPing(null), false);
 });
 
+test('静默模式下 peerAlive 为 null，不因未探测就判定死隧道（保旧行为）', async () => {
+	const { detectCandidates } = await import('../lib/nets.js');
+	invalidateResolveCache();
+	const rows = detectCandidates({ interfaces: IFACES, peers: new Map([['utun4', '10.8.8.8']]) });
+	const utun = rows.find((r) => r.name === 'utun4');
+	assert.equal(utun.peerAlive, null, '未开 probePeers 时不应声称知道对端状态');
+	assert.equal(utun.eligible, true, '未探测不能把隧道判成不可用');
+});
+
+test('probePeerLiveness 导出可用（对端探测的入口）', async () => {
+	const { probePeerLiveness } = await import('../lib/nets.js');
+	assert.equal(typeof probePeerLiveness, 'function');
+	// 空表不发任何探测，直接返回空 Map
+	assert.equal(probePeerLiveness(new Map()).size, 0);
+});
+
 
 test('prefer=hostname 不得影响虚拟网：隧道地址仍在列表里，免密网段不被清空', async () => {
 	const { listOverlayAddresses } = await import('../lib/auth/overlay.js');
